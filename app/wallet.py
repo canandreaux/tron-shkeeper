@@ -1,4 +1,6 @@
 from decimal import Decimal
+import json
+from .db import query_db2
 
 import tronpy.exceptions
 from tronpy.keys import PrivateKey
@@ -60,7 +62,7 @@ class Wallet:
         bandwidth = res.get("freeNetLimit", 0) - res.get("freeNetUsed", 0)
         return Decimal(bandwidth)
 
-    def transfer(self, dst, amount, src_address: TronAddress = None):
+    def transfer(self, dst, amount, src_address: TronAddress = None, *, journal_key=None):
         if src_address:
             src_account = self.key_repository.get_by_public(src_address)
         else:
@@ -88,7 +90,12 @@ class Wallet:
         txn = txn.build().sign(
             PrivateKey(bytes.fromhex(wallet_encryption.decrypt(src_account["private"])))
         )
-        # logger.debug(f"about to broadcast {txn=}")
+        # Autocommit and the unique name prevent a redelivered task from paying twice.
+        if journal_key:
+            query_db2(
+                "INSERT INTO settings (name, value) VALUES (%s, %s)",
+                (journal_key, json.dumps({"dest": dst, "amount": str(amount), "txids": [txn.txid]})),
+            )
         txn_res = txn.broadcast().wait()
 
         logger.info(

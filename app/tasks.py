@@ -82,14 +82,22 @@ def prepare_multipayout(payout_list, symbol, store_id: int = 1):
     return steps
 
 
-@celery.task()
-def payout(steps, symbol, store_id: int = 1):
+@celery.task(bind=True)
+def payout(self, steps, symbol, store_id: int = 1):
     wallet = Wallet(symbol, store_id=store_id)
+    task_id = self.request.id
+
+    def send(item):
+        index, step = item
+        return wallet.transfer(
+            step["dst"], step["amount"],
+            journal_key=f"payout:{store_id}:{symbol}:{task_id}:{index}",
+        )
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=config.CONCURRENT_MAX_WORKERS
     ) as executor:
         payout_results = list(
-            executor.map(lambda x: wallet.transfer(x["dst"], x["amount"]), steps)
+            executor.map(send, enumerate(steps))
         )
     post_payout_results.delay(payout_results, symbol, store_id)
     return payout_results

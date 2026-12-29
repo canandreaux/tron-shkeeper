@@ -1,4 +1,8 @@
 from decimal import Decimal
+import json
+from uuid import UUID
+from ..db import query_db2
+from ..connection_manager import ConnectionManager
 
 from flask import g, request
 from flask import current_app as app
@@ -90,7 +94,40 @@ def payout(to, amount):
 @api.post("/task/<id>")
 def get_task(id):
     task = celery.AsyncResult(id)
+    if task.status in ("FAILURE", "PENDING"):
+        try:
+            canonical = str(UUID(id))
+        except ValueError:
+            canonical = None
+        if canonical:
+            rows = query_db2(
+                "SELECT value FROM settings WHERE name LIKE %s ORDER BY name",
+                (f"payout:{g.store_id}:{g.symbol}:{canonical}:%",),
+            )
+            if rows:
+                return recover_payouts([json.loads(row["value"]) for row in rows], g.symbol)
     if isinstance(task.result, Exception):
         return {"status": task.status, "result": task.result.args[0]}
     else:
         return {"status": task.status, "result": task.result}
+
+
+def recover_payouts(records, symbol):
+    # Never submit another transfer. A missing receipt is not a rejection.
+    for record in records:
+        txid = record["txids"][0]
+        try:
+            info = ConnectionManager.client().get_solid_transaction_info(txid)
+        except Exception as exc:
+            logger.warning("Payout receipt pending %s: %s", txid, type(exc).__name__)
+            return {"status": "PENDING", "result": None}
+        if not info or info.get("id") != txid or not info.get("blockNumber"):
+            return {"status": "PENDING", "result": None}
+        result = info.get("receipt", {}).get("result")
+        if info.get("result") == "FAILED" or result in ("REVERT", "OUT_OF_ENERGY"):
+            record.update(status="error", message=result or "FAILED")
+        elif result == "SUCCESS" or (symbol == "TRX" and info.get("contractResult") == [""]):
+            record["status"] = "success"
+        else:
+            return {"status": "PENDING", "result": None}
+    return {"status": "SUCCESS", "result": records}
