@@ -29,6 +29,7 @@ from .wallet import Wallet
 from .repositories import AllStoresKeyReader, BalanceRepository, KeyRepository
 from .utils import (
     est_vote_tx_bw_cons,
+    estimate_energy_wait,
     get_energy_delegator,
     get_key,
     has_free_bw,
@@ -108,6 +109,8 @@ def transfer_trc20_from(onetime_acc, symbol, store_id: int = 1):
     """
     Transfers TRC20 from onetime to main account
     """
+    if not config.AUTO_SWEEP_ENABLED:
+        return False
     logger = _tenant_logger(store_id)
 
     tron_client = ConnectionManager.client()
@@ -209,6 +212,11 @@ def transfer_trc20_from(onetime_acc, symbol, store_id: int = 1):
     logger.info(f"Check ONETIME={onetime_publ_key} {symbol} balance")
     min_threshold = config.get_min_transfer_threshold(symbol)
     balance = Decimal(token_balance) / 10**precision
+    if balance == 0:
+        # already sweeped but db balance is not updated for some reason
+        # return something true-like for balance to be zeroed by the caller
+        return {"status": "success", "info": "already sweeped"}
+
     if balance <= min_threshold:
         logger.warning(
             f"Treshold not reached for {onetime_publ_key}. Has: {balance} {symbol} need: {min_threshold} {symbol}. Terminating transfer."
@@ -511,6 +519,8 @@ def transfer_trx_from(onetime_publ_key, store_id: int = 1):
     """
     Transfers TRX from onetime to main account
     """
+    if not config.AUTO_SWEEP_ENABLED:
+        return False
     logger = _tenant_logger(store_id)
     logger.info(f"Starting TRX transfer from onetime account {onetime_publ_key}")
     key_repository = KeyRepository(store_id=store_id)
@@ -543,7 +553,7 @@ def transfer_trx_from(onetime_publ_key, store_id: int = 1):
 
     onetime_acc_balance = tron_client.get_account_balance(onetime_publ_key)
     if onetime_acc_balance == 0:
-        return {"status": "error", "error": "skipping 0 TRX account"}
+        return {"status": "success", "info": "already sweeped"}
 
     tx_trx = tron_client.trx.transfer(
         onetime_publ_key, main_publ_key, int(onetime_acc_balance * 1_000_000)
@@ -592,11 +602,16 @@ def is_task_running(task_instance, name: str, args: List = None, kwargs: Dict = 
 
 @celery.task(bind=True)
 @skip_if_running
-def scan_accounts(self, *args, **kwargs):
+def balance_collector(self, *args, **kwargs):
     """
-    Scans onetime accounts balances (trc20, trx),
-    saves it to database and transfers to main account.
+    Scans onetime accounts balances (trc20, trx) and saves them to the database.
+    Sweeping is handled separately by funds_sweeper.
     """
+    if not config.AUTO_SWEEP_ENABLED:
+        return "paused"
+    if is_task_running(self, "app.tasks.funds_sweeper"):
+        logger.info("balance_collector: funds_sweeper is running, skipping this run")
+        return "funds_sweeper is running, skipping"
 
     task_start = time.monotonic()
     balance_repository = BalanceRepository()
@@ -606,14 +621,14 @@ def scan_accounts(self, *args, **kwargs):
         "balances": collections.defaultdict(Decimal),
         "exception_num": 0,
     }
+    found_positive_balance = False
 
     account_rows = AllStoresKeyReader().list_onetime_accounts()
     accounts = [row["public"] for row in account_rows]
     account_store_ids = {row["public"]: int(row["store_id"]) for row in account_rows}
 
-    balances_to_collect = {"trx": [], "trc20": []}
-
     total = len(accounts)
+    logger.info(f"balance_collector: scanning {total} onetime accounts")
     collection_loop_start = time.monotonic()
     for index, account in enumerate(accounts, start=1):
         try:
@@ -649,9 +664,7 @@ def scan_accounts(self, *args, **kwargs):
                     balance_repository.upsert(account, symbol, trc20_balance)
 
                 if trc20_balance > 0:
-                    balances_to_collect["trc20"].append(
-                        [account, symbol, trc20_balance, account_store_ids[account]]
-                    )
+                    found_positive_balance = True
 
             #
             # TRX
@@ -683,9 +696,7 @@ def scan_accounts(self, *args, **kwargs):
                 balance_repository.upsert(account, "TRX", trx_balance)
 
             if trx_balance > 0:
-                balances_to_collect["trx"].append(
-                    [account, trx_balance, account_store_ids[account]]
-                )
+                found_positive_balance = True
 
             logger.debug(
                 f"Scanned {index} of {len(accounts)} accounts, found: "
@@ -698,7 +709,7 @@ def scan_accounts(self, *args, **kwargs):
             ):
                 _now = time.monotonic()
                 logger.info(
-                    f"scan_accounts balance collection: {index * 100 // total}% ({index}/{total} accounts)"
+                    f"balance_collector: {index * 100 // total}% ({index}/{total} accounts)"
                     f" | loop {_now - collection_loop_start:.1f}s | task {_now - task_start:.1f}s"
                 )
 
@@ -708,108 +719,142 @@ def scan_accounts(self, *args, **kwargs):
             )
             stats["exception_num"] += 1
 
-    # Sort trc20 balances by balance in descending order
-    balances_to_collect["trc20"].sort(key=lambda x: x[2], reverse=True)
-    logger.info("TRC20 queue length: %d" % len(balances_to_collect["trc20"]))
-    # Log histogram of TRC20 balances
-    bins = [
-        5,
-        10,
-        20,
-        30,
-        40,
-        50,
-        60,
-        70,
-        80,
-        90,
-        100,
-        200,
-        300,
-        400,
-        500,
-        600,
-        700,
-        800,
-        900,
-        1000,
-        2000,
-    ]
-    histogram = collections.Counter()
-    for _, _, balance, _ in balances_to_collect["trc20"]:
-        for b in bins:
-            if balance <= b:
-                histogram[f"<={b}"] += 1
-                break
-        else:
-            histogram[">=2000"] += 1
-    logger.info(
-        "TRC20 balances histogram: "
-        + ", ".join([f"{k}: {v}" for k, v in histogram.items()])
-    )
-    trc20_total = len(balances_to_collect["trc20"])
-    trc20_sweep_start = time.monotonic()
-    for trc20_idx, (account, symbol, trc20_balance, store_id) in enumerate(
-        balances_to_collect["trc20"], start=1
-    ):
-        _retry_deadline = time.monotonic() + config.SWEEP_TRC20_RETRY_TIMEOUT
-        _retry_delay = config.SWEEP_TRC20_RETRY_INITIAL_DELAY
-        _retry_attempt = 0
-        while True:
+    if found_positive_balance:
+        logger.info("balance_collector: positive balances found, triggering funds_sweeper")
+        funds_sweeper.delay()
+    else:
+        logger.info("balance_collector: no positive balances found, not triggering funds_sweeper")
+
+    return stats
+
+
+@celery.task(bind=True)
+@skip_if_running
+def funds_sweeper(self, *args, **kwargs):
+    """
+    Sweeps the onetime account with the largest TRC20 balance, then unconditionally
+    sweeps every onetime account holding only TRX. Chains itself while TRC20 balances
+    remain, or triggers balance_collector once none are left.
+    """
+    if not config.AUTO_SWEEP_ENABLED:
+        return "paused"
+    if is_task_running(self, "app.tasks.balance_collector"):
+        logger.info("funds_sweeper: balance_collector is running, skipping this run")
+        return "balance_collector is running, skipping"
+
+    balance_repository = BalanceRepository()
+
+    initial_trc20_row = balance_repository.get_top_trc20_balance()
+
+    skip_trc20_this_cycle = False
+
+    if initial_trc20_row:
+        account = initial_trc20_row["account"]
+        symbol = initial_trc20_row["symbol"]
+        balance = initial_trc20_row["balance"]
+        store_id = initial_trc20_row["store_id"]
+        logger.info(
+            f"[store_id={store_id}] funds_sweeper: top TRC20 candidate "
+            f"{account} {balance} {symbol}"
+        )
+
+        if config.ENERGY_DELEGATION_MODE:
+            tron_client = ConnectionManager.client()
+            _, energy_delegator_pub = get_energy_delegator(store_id=store_id)
+            _, main_publ_key = get_key(KeyType.fee_deposit, store_id=store_id)
+
+            if config.ENERGY_DELEGATION_MODE_TRC20_TRANSFER_ENERGY_ESTIMATE_OVERRIDE:
+                required_energy = (
+                    config.ENERGY_DELEGATION_MODE_TRC20_TRANSFER_ENERGY_ESTIMATE_OVERRIDE
+                )
+            else:
+                required_energy = tron_client.get_estimated_energy(
+                    account,
+                    config.get_contract_address(symbol),
+                    "transfer(address,uint256)",
+                    trx_abi.encode_single(
+                        "(address,uint256)", (main_publ_key, 42)
+                    ).hex(),
+                )
+
             try:
-                if not is_task_running(
-                    self,
-                    "app.tasks.transfer_trc20_from",
-                    args=[account, symbol, store_id],
-                ):
-                    transfer_trc20_from(account, symbol, store_id=store_id)
-                break
-            except Exception as e:
-                _retry_attempt += 1
-                if time.monotonic() + _retry_delay > _retry_deadline:
-                    logger.warning(
-                        f"[store_id={store_id}] {account} transfer failed after "
-                        f"{_retry_attempt} attempt(s), giving up: {e}"
-                    )
-                    break
+                wait_seconds = estimate_energy_wait(
+                    tron_client, energy_delegator_pub, required_energy
+                )
+            except RuntimeError as e:
                 logger.warning(
-                    f"[store_id={store_id}] {account} transfer error "
-                    f"(attempt {_retry_attempt}, retrying in {_retry_delay}s): {e}"
+                    f"[store_id={store_id}] energy delegator {energy_delegator_pub} "
+                    f"recovery rate unavailable, skipping TRC20 sweep this cycle: {e}"
                 )
-                time.sleep(_retry_delay)
-                _retry_delay = min(
-                    _retry_delay * 2, config.SWEEP_TRC20_RETRY_TIMEOUT
+                skip_trc20_this_cycle = True
+                wait_seconds = 0
+
+            if not skip_trc20_this_cycle and wait_seconds > config.ENERGY_WAIT_MAX_SECONDS:
+                logger.warning(
+                    f"[store_id={store_id}] energy delegator {energy_delegator_pub} "
+                    f"needs {wait_seconds:.0f}s to recover {required_energy} energy, "
+                    f"exceeds ENERGY_WAIT_MAX_SECONDS={config.ENERGY_WAIT_MAX_SECONDS}. "
+                    "Skipping TRC20 sweep this cycle."
                 )
-        if (
-            trc20_total > 0
-            and (trc20_idx * 100 // trc20_total) // _progress_interval
-            > ((trc20_idx - 1) * 100 // trc20_total) // _progress_interval
-        ):
-            _now = time.monotonic()
+                skip_trc20_this_cycle = True
+            elif not skip_trc20_this_cycle and wait_seconds > 0:
+                logger.info(
+                    f"[store_id={store_id}] waiting {wait_seconds:.0f}s for energy "
+                    f"delegator {energy_delegator_pub} to recover {required_energy} energy"
+                )
+                time.sleep(wait_seconds)
+
+    else:
+        logger.info("funds_sweeper: no TRC20 candidates found")
+
+    # Re-select the top balance after any energy wait, since it may no longer be the top one
+    trc20_row = (
+        balance_repository.get_top_trc20_balance()
+        if initial_trc20_row and not skip_trc20_this_cycle
+        else None
+    )
+
+    if trc20_row:
+        account = trc20_row["account"]
+        symbol = trc20_row["symbol"]
+        balance = trc20_row["balance"]
+        store_id = trc20_row["store_id"]
+        logger.info(
+            f"[store_id={store_id}] funds_sweeper: sweeping TRC20 candidate "
+            f"{account} {balance} {symbol}"
+        )
+
+        result = None
+        try:
+            if not is_task_running(
+                self,
+                "app.tasks.transfer_trc20_from",
+                args=[account, symbol, store_id],
+            ):
+                result = transfer_trc20_from(account, symbol, store_id=store_id)
+        except Exception as e:
+            logger.warning(f"[store_id={store_id}] {account} transfer error: {e}")
+
+        if isinstance(result, dict) and result.get("status") != "error":
             logger.info(
-                f"[store_id={store_id}] scan_accounts TRC20 sweeping: "
-                f"{trc20_idx * 100 // trc20_total}% ({trc20_idx}/{trc20_total})"
-                f" | loop {_now - trc20_sweep_start:.1f}s | task {_now - task_start:.1f}s"
+                f"[store_id={store_id}] {account} TRC20 sweep succeeded, "
+                f"zeroing out {symbol} balance"
+            )
+            balance_repository.zero_out(account, symbol)
+        else:
+            logger.info(
+                f"[store_id={store_id}] {account} TRC20 sweep did not complete, "
+                "balance left unchanged"
             )
 
-    # Sort trx balances by balance in descending order
-    balances_to_collect["trx"].sort(key=lambda x: x[1], reverse=True)
-    accounts_with_trc20 = {
-        acc for acc, _sym, _bal, _store_id in balances_to_collect["trc20"]
-    }
-    trx_total = len(balances_to_collect["trx"])
-    trx_sweep_start = time.monotonic()
-    # logger.info(balances_to_collect["trx"])
-    for trx_idx, (account, trx_balance, store_id) in enumerate(
-        balances_to_collect["trx"], start=1
-    ):
+    trx_only_rows = balance_repository.list_trx_only_balances()
+    logger.info(f"funds_sweeper: {len(trx_only_rows)} TRX-only account(s) to sweep")
+    for row in trx_only_rows:
+        account = row["account"]
+        store_id = row["store_id"]
+        result = None
         try:
-            if account in accounts_with_trc20:
-                logger.info(
-                    f"[store_id={store_id}] Skipping TRX sweep for {account}: "
-                    "account has TRC20 balance"
-                )
-            elif not is_task_running(
+            if not is_task_running(
                 self,
                 "app.tasks.transfer_trx_from",
                 args=[account, store_id],
@@ -817,22 +862,27 @@ def scan_accounts(self, *args, **kwargs):
                 # We don't need to check if account has a free bandwidth because tx will raise tronpy.exceptions.ValidationError
                 # if there is not enough TRX to burn for bandwidth. We are sending the entire TRX balance,
                 # so there will be no TRX to burn for sure.
-                transfer_trx_from(account, store_id=store_id)
+                result = transfer_trx_from(account, store_id=store_id)
         except Exception as e:
             logger.warning(f"[store_id={store_id}] {account} transfer error: {e}")
-        if (
-            trx_total > 0
-            and (trx_idx * 100 // trx_total) // _progress_interval
-            > ((trx_idx - 1) * 100 // trx_total) // _progress_interval
-        ):
-            _now = time.monotonic()
+            continue
+        if isinstance(result, dict) and result.get("status") != "error":
             logger.info(
-                f"[store_id={store_id}] scan_accounts TRX sweeping: "
-                f"{trx_idx * 100 // trx_total}% ({trx_idx}/{trx_total})"
-                f" | loop {_now - trx_sweep_start:.1f}s | task {_now - task_start:.1f}s"
+                f"[store_id={store_id}] {account} TRX sweep succeeded, zeroing out balance"
+            )
+            balance_repository.zero_out(account, "TRX")
+        else:
+            logger.info(
+                f"[store_id={store_id}] {account} TRX sweep did not complete, "
+                "balance left unchanged"
             )
 
-    return stats
+    if trc20_row:
+        logger.info("funds_sweeper: TRC20 candidate processed, re-triggering funds_sweeper")
+        funds_sweeper.delay()
+    else:
+        logger.info("funds_sweeper: no TRC20 candidates left, triggering balance_collector")
+        balance_collector.delay()
 
 
 @celery.task(bind=True)
@@ -926,4 +976,5 @@ def setup_periodic_tasks(sender: Celery, **kwargs):
     if config.SR_VOTING:
         vote_for_sr.delay()
 
-    sender.add_periodic_task(config.BALANCES_RESCAN_PERIOD, scan_accounts.s())
+    if config.AUTO_SWEEP_ENABLED:
+        sender.add_periodic_task(config.BALANCES_RESCAN_PERIOD, funds_sweeper.s())

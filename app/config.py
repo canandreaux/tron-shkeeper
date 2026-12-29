@@ -17,9 +17,8 @@ class Settings(BaseSettings):
     CONCURRENT_MAX_WORKERS: int = 1
     CONCURRENT_MAX_RETRIES: int = 10
     BALANCES_RESCAN_PERIOD: int = 3600
+    AUTO_SWEEP_ENABLED: bool = False
     SCAN_ACCOUNTS_PROGRESS_LOG_INTERVAL: int = 5
-    SWEEP_TRC20_RETRY_INITIAL_DELAY: int = 10
-    SWEEP_TRC20_RETRY_TIMEOUT: int = 3600
     SAVE_BALANCES_TO_DB: bool = True
     REDIS_HOST: str = "localhost"
     FULLNODE_URL: str = "http://fullnode.tron.shkeeper.io"
@@ -30,8 +29,9 @@ class Settings(BaseSettings):
     API_PASSWORD: str = Field("shkeeper", alias="BTC_PASSWORD")
     SHKEEPER_BACKEND_KEY: str = "shkeeper"
     SHKEEPER_HOST: str = "localhost:5000"
-    INTERNAL_TX_FEE: Decimal = Decimal(40)
-    TX_FEE: Decimal = Decimal(40)  # includes bandwidth, energy and activation fees
+    INTERNAL_TX_FEE: Decimal = Decimal(20)
+    TX_FEE: Decimal = Decimal(20)  # includes bandwidth, energy and activation fees
+    TRX_PAYOUT_FEE: Decimal = Decimal(1)  # per-transfer fee for native TRX multipayouts
     TX_FEE_LIMIT: Decimal = Decimal(
         50
     )  # max TRX tx can burn for resources (energy, bandwidth)
@@ -65,6 +65,8 @@ class Settings(BaseSettings):
     ENERGY_DELEGATION_MODE_TRC20_TRANSFER_ENERGY_ESTIMATE_OVERRIDE: int | None = None
     ENERGY_DELEGATION_MODE_SEPARATE_BALANCE_AND_ENERGY_ACCOUNTS: bool = False
     ENERGY_DELEGATION_MODE_ENERGY_ACCOUNT_PUB_KEY: str | None = None
+    # Max seconds funds_sweeper will wait for delegator energy recovery before skipping the TRC20 sweep this cycle
+    ENERGY_WAIT_MAX_SECONDS: int = 3600
     # Voting
     SR_VOTING: bool = False
     SR_VOTES: Json[list[SrVote]] | None = None

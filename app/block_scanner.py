@@ -23,7 +23,7 @@ from .exceptions import (
     BadContractResult,
 )
 from .connection_manager import ConnectionManager
-from .repositories import AllStoresKeyReader
+from .repositories import AllStoresKeyReader, BalanceRepository
 
 
 class BlockScanner:
@@ -91,7 +91,6 @@ class BlockScanner:
     @classmethod
     def count_watched_accounts(cls):
         return len(cls.WATCHED_ACCOUNTS)
-
 
     def get_last_seen_block_num(self) -> int:
         row = query_db2(
@@ -175,8 +174,6 @@ class BlockScanner:
             raise NotificationFailed(res)
 
     def scan(self, block_num: int) -> bool:
-        from .tasks import transfer_trc20_from, transfer_trx_from
-
         try:
             key_reader = AllStoresKeyReader()
             block = self.download_block(block_num)
@@ -220,9 +217,7 @@ class BlockScanner:
                         and tron_tx.src_addr in valid_addresses
                         and tron_tx.dst_addr in valid_addresses
                     ):
-                        logger.info(
-                            f"Ignoring local TRX tx: {tron_tx}"
-                        )
+                        logger.info(f"Ignoring local TRX tx: {tron_tx}")
                         continue
 
                     if tron_tx.dst_addr in valid_addresses:
@@ -238,26 +233,14 @@ class BlockScanner:
                                     f"owner: {tron_tx.dst_addr}"
                                 )
                                 continue
-                            # Send funds to main account
-                            if tron_tx.is_trc20:
-                                if config.DEVMODE_CELERY_NODELAY:
-                                    transfer_trc20_from(
-                                        tron_tx.dst_addr, tron_tx.symbol, store_id
-                                    )
-                                else:
-                                    transfer_trc20_from.delay(
-                                        tron_tx.dst_addr, tron_tx.symbol, store_id
-                                    )
-                            else:
-                                if config.ENERGY_DELEGATION_MODE:
-                                    # Don't send TRX immediately to not waste free bandwidth.
-                                    # Funds will be sweeped by scan_accounts task
-                                    # if the account does not hold TRC20 tokens.
-                                    pass
-                                else:
-                                    transfer_trx_from.delay(
-                                        tron_tx.dst_addr, store_id
-                                    )
+                            symbol = tron_tx.symbol if tron_tx.is_trc20 else "TRX"
+                            BalanceRepository().increment(
+                                tron_tx.dst_addr, symbol, tron_tx.amount
+                            )
+                            from .tasks import funds_sweeper
+
+                            if config.AUTO_SWEEP_ENABLED:
+                                funds_sweeper.delay()
                         else:
                             logger.warning(
                                 f"Not sending notification for tx with status {tron_tx.status}: {tron_tx}"
@@ -375,7 +358,8 @@ def block_scanner_stats(bs: BlockScanner):
             if abs(h - b_now) <= 1:
                 eta = "in sync"
             logger.info(
-                f"Stats: scan_bps={ss} | now_block={b_now} | head_block={h} | eta={eta} | accs={bs.count_watched_accounts()}"
+                f"accs={bs.count_watched_accounts()} wallet_last_block={b_now} "
+                f"fullnode_last_block={h} diff={h - b_now} bps={ss:.1f} eta={eta} "
             )
         except Exception as e:
             sleep_sec = 60

@@ -46,20 +46,35 @@ def multipayout():
         if transfer["amount"] <= 0:
             raise Exception(f"Payout amount should be a positive number: {transfer}")
 
-    wallet = Wallet(g.symbol, store_id=g.store_id)
-    balance = wallet.balance
     need_tokens = sum([transfer["amount"] for transfer in payout_list])
-    if balance < need_tokens:
-        pass
-        # raise Exception(f"Not enough {g.symbol} tokens to make all payouts. Has: {balance}, need: {need_tokens}")
 
-    need_currency = len(payout_list) * config.TX_FEE
-    trx_balance = Wallet(store_id=g.store_id).balance
-    if trx_balance < need_currency:
-        raise Exception(
-            f"Not enough TRX tokens at fee-deposit account {wallet.main_account} to pay payout fees. "
-            f"Has: {trx_balance}, need: {need_currency}"
-        )
+    if g.symbol == "TRX":
+        # native currency: transfer amounts and fees are drawn from the same balance
+        wallet = Wallet(g.symbol, store_id=g.store_id)
+        balance = wallet.balance
+        need_currency = len(payout_list) * config.TRX_PAYOUT_FEE
+        need_total = need_tokens + need_currency
+        if balance < need_total:
+            raise Exception(
+                f"Not enough TRX to make all payouts and pay fees. "
+                f"Has: {balance}, need: {need_total}"
+            )
+        trx_balance = balance
+    else:
+        wallet = Wallet(g.symbol, store_id=g.store_id)
+        balance = wallet.balance
+        if balance < need_tokens:
+            raise Exception(
+                f"Not enough {g.symbol} tokens to make all payouts. Has: {balance}, need: {need_tokens}"
+            )
+
+        need_currency = len(payout_list) * config.TX_FEE
+        trx_balance = Wallet(store_id=g.store_id).balance
+        if trx_balance < need_currency:
+            raise Exception(
+                f"Not enough TRX tokens to pay payout fees. "
+                f"Has: {trx_balance}, need: {need_currency}"
+            )
 
     if "dryrun" in request.args:
         return {
@@ -99,7 +114,7 @@ def get_task(id):
             canonical = str(UUID(id))
         except ValueError:
             canonical = None
-        if canonical:
+        if canonical and g.symbol in ("TRX", "USDT", "USDC"):
             rows = query_db2(
                 "SELECT value FROM settings WHERE name LIKE %s ORDER BY name",
                 (f"payout:{g.store_id}:{g.symbol}:{canonical}:%",),
@@ -120,14 +135,14 @@ def recover_payouts(records, symbol):
             info = ConnectionManager.client().get_solid_transaction_info(txid)
         except Exception as exc:
             logger.warning("Payout receipt pending %s: %s", txid, type(exc).__name__)
-            return {"status": "PENDING", "result": None}
+            return {"status": "RECONCILING", "result": None}
         if not info or info.get("id") != txid or not info.get("blockNumber"):
-            return {"status": "PENDING", "result": None}
+            return {"status": "RECONCILING", "result": None}
         result = info.get("receipt", {}).get("result")
         if info.get("result") == "FAILED" or result in ("REVERT", "OUT_OF_ENERGY"):
             record.update(status="error", message=result or "FAILED")
         elif result == "SUCCESS" or (symbol == "TRX" and info.get("contractResult") == [""]):
             record["status"] = "success"
         else:
-            return {"status": "PENDING", "result": None}
+            return {"status": "RECONCILING", "result": None}
     return {"status": "SUCCESS", "result": records}
